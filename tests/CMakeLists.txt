@@ -78,7 +78,7 @@ add_test(NAME sh2_arithmetic COMMAND sh2_arithmetic_test)
 add_executable(sh2_generate_stops generate_stops.c)
 target_link_libraries(sh2_generate_stops PRIVATE sh2_catalog_emitter)
 set(stops_functions "")
-foreach(name IN ITEMS one many first second)
+foreach(name IN ITEMS one many first second lost)
     list(APPEND stops_functions "${CMAKE_CURRENT_BINARY_DIR}/stops_${name}.c")
 endforeach()
 add_custom_command(OUTPUT ${stops_functions} COMMAND sh2_generate_stops ${stops_functions}

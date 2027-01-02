@@ -52,6 +52,8 @@ typedef struct {
     /* Sorted by address. */
     const Sh2LiveWord *live;
     size_t live_count;
+    /* Also let the functions start at their resume points: see Sh2FunctionCode. */
+    bool resume_points;
 } Sh2FunctionImage;
 
 typedef struct {

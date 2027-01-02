@@ -108,6 +108,7 @@ typedef struct {
     uint8_t *local;
     uint32_t *queue;
     size_t queued;
+    uint32_t *resume; /* Per word, the entry of the function that resumes there plus 1, or 0. NULL without resume points. */
 } Body;
 
 static bool enqueue(Body *body, uint32_t pc, bool tail)
@@ -191,6 +192,52 @@ static bool any_live(const Sh2FunctionImage *image, uint32_t first, uint32_t las
     return false;
 }
 
+static bool byte_copy(const Sh2FunctionImage *image, uint32_t pc)
+{
+    const size_t offset = pc - image->base;
+    return image->size - offset >= SH2_BYTE_COPY_BYTES && sh2_function_byte_copy(image->bytes + offset) &&
+           !any_live(image, pc, pc + SH2_BYTE_COPY_BYTES - 2);
+}
+
+/* Entries, and what other functions own already, are left out: one way in is enough. */
+static void add_resume_point(const Body *body, uint32_t pc)
+{
+    const uint32_t offset = (pc & ~body->image->alias_mask) - body->image->base;
+    if (offset < body->image->size && body->local[offset / 2] && !(body->graph->flags[offset / 2] & SH2_FUNCTION_ENTRY) &&
+        !body->resume[offset / 2])
+        body->resume[offset / 2] = body->entry + 1;
+}
+
+/* Wherever the emitted code hands over inside the function: the loops' safepoints, sleep, a bound copy, and the return of a call. */
+static void find_resume_points(const Body *body)
+{
+    const Sh2FunctionImage *image = body->image;
+    for (size_t i = 0; i < body->queued; ++i) {
+        const uint32_t pc = body->queue[i];
+        if (byte_copy(image, pc))
+            add_resume_point(body, pc);
+        const uint16_t *words;
+        uint16_t single;
+        const size_t count = sh2_function_words(image, pc, &single, &words);
+        for (size_t j = 0; j < count; ++j) {
+            const Sh2Instruction op = sh2_decode(words[j]);
+            const uint32_t branch = pc + 4 + (uint32_t)op.displacement;
+            if (op.opcode == SH2_OP_SLEEP || call(op.opcode))
+                add_resume_point(body, pc + (op.delayed ? 4 : 2));
+            else if (direct_branch(op.opcode) && !sh2_function_goes_on(pc, branch))
+                add_resume_point(body, branch);
+            else if (indirect_branch(op.opcode)) {
+                uint32_t literal;
+                if (sh2_function_literal_target(image, pc, words[j], &literal) && !sh2_function_goes_on(pc, literal))
+                    add_resume_point(body, literal);
+                for (size_t k = sh2_observed_target_begin(image, pc); k < image->target_count && image->targets[k].source == pc; ++k)
+                    if (!sh2_function_goes_on(pc, image->targets[k].target))
+                        add_resume_point(body, image->targets[k].target);
+            }
+        }
+    }
+}
+
 static void emit_idle_poll(FILE *out, const Body *body, Sh2Instruction branch, uint32_t pc, uint32_t target)
 {
     const Sh2FunctionImage *image = body->image;
@@ -252,13 +299,6 @@ static void emit_indirect_jump(FILE *out, const Body *body, uint32_t pc, uint16_
     if (has_literal)
         emit_indirect_case(out, body, pc, literal);
     fprintf(out, "    default: SH2_UNBOUND(0x%08" PRIx32 ", destination);\n    }\n", pc);
-}
-
-static bool byte_copy(const Sh2FunctionImage *image, uint32_t pc)
-{
-    const size_t offset = pc - image->base;
-    return image->size - offset >= SH2_BYTE_COPY_BYTES && sh2_function_byte_copy(image->bytes + offset) &&
-           !any_live(image, pc, pc + SH2_BYTE_COPY_BYTES - 2);
 }
 
 static void emit_live_read(FILE *out, uint32_t pc)
@@ -397,8 +437,23 @@ static void emit_instruction(FILE *out, const Body *body, uint32_t pc, uint16_t 
     }
 }
 
+/* After the stop at the address the function was called with. */
+static void emit_resume(FILE *out, const Body *body)
+{
+    fprintf(out, "    if (start != 0x%08" PRIx32 ") switch (start) {\n", body->entry);
+    for (size_t i = 0; i < body->graph->words; ++i)
+        if (body->resume[i] == body->entry + 1) {
+            const uint32_t pc = body->image->base + (uint32_t)i * 2;
+            fprintf(out, "    case 0x%08" PRIx32 ": goto pc_%08" PRIx32 ";\n", pc, pc);
+        }
+    fputs("    default: break;\n    }\n", out);
+}
+
 static void emit_body(FILE *out, const Body *body)
 {
+    bool resumes = false;
+    for (size_t i = 0; body->resume && !resumes && i < body->graph->words; ++i)
+        resumes = body->resume[i] == body->entry + 1;
     fprintf(out, "static Sh2FunctionResult fn_%08" PRIx32 "(Sh2FunctionContext *context)\n{\n", body->entry);
     fprintf(out, "    context->fault_delay_pending = false; context->fault_delay_target = 0; context->exit_after_instruction = false;\n"
                  "    bool in_delay_slot = false; uint32_t delay_destination = 0;\n"
@@ -406,10 +461,14 @@ static void emit_body(FILE *out, const Body *body)
                  "    Sh2FunctionRegisters regs = context->registers;\n"
                  "    Sh2FunctionRegisters *state = &regs;\n"
                  "    (void)state;\n    uint64_t cost = 0, instructions = 0;\n"
-                 "    uint32_t pc_bias = context->pc & 0x%08" PRIx32 ";\n"
-                 "    if (context->goes_on) context->goes_on = false; else SH2_SAFE(SH2_PC(0x%08" PRIx32 "));\n"
-                 "    goto pc_%08" PRIx32 ";\n",
-            body->image->alias_mask, body->entry, body->entry);
+                 "    uint32_t pc_bias = context->pc & 0x%08" PRIx32 ";\n", body->image->alias_mask);
+    if (resumes) {
+        fputs("    const uint32_t start = context->pc - pc_bias;\n"
+              "    if (context->goes_on) context->goes_on = false; else SH2_SAFE(SH2_PC(start));\n", out);
+        emit_resume(out, body);
+    } else
+        fprintf(out, "    if (context->goes_on) context->goes_on = false; else SH2_SAFE(SH2_PC(0x%08" PRIx32 "));\n", body->entry);
+    fprintf(out, "    goto pc_%08" PRIx32 ";\n", body->entry);
     for (size_t i = 0; i < body->graph->words; ++i) {
         if (!body->local[i])
             continue;
@@ -546,7 +605,23 @@ static size_t emit_live_words(FILE *out, const char *name, const Sh2FunctionImag
     return count;
 }
 
-static void emit_index(FILE *out, const char *name, const Sh2FunctionImage *image, const Sh2FunctionGraph *graph)
+static size_t emit_resume_points(FILE *out, const char *name, const Sh2FunctionGraph *graph, const uint32_t *resume)
+{
+    size_t count = 0;
+    for (size_t i = 0; resume && i < graph->words; ++i) {
+        if (!resume[i])
+            continue;
+        if (!count++)
+            fprintf(out, "static const Sh2FunctionResume %s_resume[] = {\n", name);
+        fprintf(out, "    {%zu, fn_%08" PRIx32 "},\n", i * 2, resume[i] - 1);
+    }
+    if (count)
+        fputs("};\n\n", out);
+    return count;
+}
+
+static void emit_index(FILE *out, const char *name, const Sh2FunctionImage *image, const Sh2FunctionGraph *graph,
+                       const uint32_t *resume)
 {
     const size_t live_count = emit_live_words(out, name, image, graph);
     size_t first = graph->words, last = 0;
@@ -580,7 +655,9 @@ static void emit_index(FILE *out, const char *name, const Sh2FunctionImage *imag
         }
         ++range_count;
     }
-    fprintf(out, "};\n\nconst Sh2FunctionCode %s_image = {\n"
+    fputs("};\n\n", out);
+    const size_t resume_count = emit_resume_points(out, name, graph, resume);
+    fprintf(out, "const Sh2FunctionCode %s_image = {\n"
                  "    .base = 0x%08" PRIx32 ", .size = %zu, .alias_mask = 0x%08" PRIx32 ",\n"
                  "    .hash = UINT64_C(0x%016" PRIx64 "), .code_hash = UINT64_C(0x%016" PRIx64 "),\n"
                  "    .first_entry = 0x%08" PRIx32 ", .index_words = %zu, .index = %s_index,\n"
@@ -590,6 +667,8 @@ static void emit_index(FILE *out, const char *name, const Sh2FunctionImage *imag
             image->base + (uint32_t)first * 2, last - first + 1, name, name, range_count);
     if (live_count)
         fprintf(out, "    .live = %s_live, .live_count = %zu,\n", name, live_count);
+    if (resume_count)
+        fprintf(out, "    .resume = %s_resume, .resume_count = %zu,\n", name, resume_count);
     fprintf(out, "};\n\n#define %s_lookup(context, pc) sh2_function_lookup_or_resolve(&%s_image, context, pc)\n\n", name, name);
 }
 
@@ -657,7 +736,8 @@ bool sh2_emit_functions(FILE *out, FILE *errors, const char *name, const Sh2Func
     }
     uint8_t *local = malloc(graph.words);
     uint32_t *queue = malloc(graph.words * sizeof(*queue));
-    bool ok = local && queue;
+    uint32_t *resume = image->resume_points ? calloc(graph.words, sizeof(*resume)) : NULL;
+    bool ok = local && queue && (resume || !image->resume_points);
     for (unsigned pass = 0; ok && pass < 2; ++pass) {
         if (pass) {
             emit_support(out);
@@ -669,14 +749,16 @@ bool sh2_emit_functions(FILE *out, FILE *errors, const char *name, const Sh2Func
                              "static Sh2FunctionResult fn_%08" PRIx32 "(Sh2FunctionContext *context);\n",
                         pc, name, pc, pc);
             }
-            emit_index(out, name, image, &graph);
+            emit_index(out, name, image, &graph, resume);
         }
         for (size_t i = 0; ok && i < graph.words; ++i) {
             if (!(graph.flags[i] & SH2_FUNCTION_ENTRY))
                 continue;
             memset(local, 0, graph.words);
-            Body body = {image, &graph, name, image->base + (uint32_t)i * 2, local, queue, 0};
+            Body body = {image, &graph, name, image->base + (uint32_t)i * 2, local, queue, 0, resume};
             ok = build_body(&body, errors);
+            if (ok && !pass && resume)
+                find_resume_points(&body);
             if (ok && pass)
                 emit_body(out, &body);
         }
@@ -692,6 +774,7 @@ bool sh2_emit_functions(FILE *out, FILE *errors, const char *name, const Sh2Func
     }
     free(local);
     free(queue);
+    free(resume);
     sh2_function_graph_destroy(&graph);
     return ok && !ferror(out);
 }

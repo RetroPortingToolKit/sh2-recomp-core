@@ -112,7 +112,7 @@ int main(int argc, char **argv)
     if (argc < 6 || !address(argv[4], &image.base)) {
         fputs("usage: sh2-function-aot <image.bin> <new-output.c|-> <name> <base> "
               "[--alias=<mask>] [--targets=<hex-pairs.txt>] [--executed=<bitmap.bin>] "
-              "[--follow-static] [--local-handoffs=<hex-pairs.txt>] [--live-words=<hex-rows.txt>] <entry> [entry ...]\n", stderr);
+              "[--follow-static] [--resume-points] [--local-handoffs=<hex-pairs.txt>] [--live-words=<hex-rows.txt>] <entry> [entry ...]\n", stderr);
         return 2;
     }
     const char *target_path = NULL;
@@ -131,6 +131,8 @@ int main(int argc, char **argv)
             bitmap_path = option + 11;
         } else if (strcmp(option, "--follow-static") == 0) {
             image.follow_static = true;
+        } else if (strcmp(option, "--resume-points") == 0) {
+            image.resume_points = true;
         } else if (strncmp(option, "--local-handoffs=", 17) == 0) {
             handoff_path = option + 17;
         } else if (strncmp(option, "--live-words=", 13) == 0) {

@@ -143,6 +143,12 @@ typedef struct {
     const uint16_t *values; /* The words the body can execute. */
 } Sh2FunctionLiveWord;
 
+/* An address inside a function where generated code can stand between two calls into it: a safepoint, a return site, or after sleep. */
+typedef struct {
+    uint32_t offset;
+    Sh2Function execute;
+} Sh2FunctionResume;
+
 struct Sh2FunctionCode {
     uint32_t base, size, alias_mask;
     uint64_t hash, code_hash;
@@ -152,12 +158,34 @@ struct Sh2FunctionCode {
     size_t code_count;
     const Sh2FunctionLiveWord *live; /* Sorted by offset, all within code. */
     size_t live_count;
+    /* Sorted by offset, without the entries. Empty unless the image asked for resume points. */
+    const Sh2FunctionResume *resume;
+    size_t resume_count;
 };
 
 static inline Sh2Function sh2_function_lookup(const Sh2FunctionCode *code, uint32_t pc)
 {
     const uint32_t offset = (pc & ~code->alias_mask) - code->first_entry;
     return !(offset & 1) && (offset >> 1) < code->index_words ? code->index[offset >> 1] : NULL;
+}
+
+/* The function that goes on at pc when its host frame is gone, after a saved state or a thread switch. Publish pc and the registers and
+   call it like an entry; goes_on says that the stop at pc is already done. It returns to the guest's caller like any function, and that
+   address is an entry or a resume point again. A call or jump from guest code is no business of this list: it needs an entry. */
+static inline Sh2Function sh2_function_resume_lookup(const Sh2FunctionCode *code, uint32_t pc)
+{
+    const uint32_t offset = (pc & ~code->alias_mask) - code->base;
+    size_t first = 0, last = code->resume_count;
+    while (first < last) {
+        const size_t mid = first + (last - first) / 2;
+        if (code->resume[mid].offset == offset)
+            return code->resume[mid].execute;
+        if (code->resume[mid].offset < offset)
+            first = mid + 1;
+        else
+            last = mid;
+    }
+    return NULL;
 }
 
 static inline Sh2Function sh2_function_lookup_or_resolve(const Sh2FunctionCode *code,
