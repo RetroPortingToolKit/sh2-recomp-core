@@ -33,6 +33,14 @@ changing bits are left out of `code_hash`, and `sh2_function_live_valid` says
 whether they hold declared values. An undeclared value runs nothing: the
 function returns `SH2_FUNCTION_UNIMPLEMENTED` before it.
 
+With `--resume-points` a function can also start where it may have stopped: at the
+target of each backward branch or jump, where a call returns to, and after `sleep`.
+`sh2_function_resume_lookup` gives the function for such an address. An engine that lost
+the host stack, by loading a saved state or because the guest switched threads, goes on
+there from the published registers, at the same clocks, and each return finds the
+caller's own resume point. Guest calls and jumps still need an entry. Without the option
+nothing changes in the generated code.
+
 A generated function hands over to its caller only at safepoints. They follow from
 the program alone: one lies where a call arrives, and one at the target of a branch
 or jump that does not go forward. Which addresses are entries, and how a program is
